@@ -111,13 +111,16 @@ function checkHeadShortcut(settings, key) {
   const store = { getState: () => ({ annotation }), dispatch() {} };
   job.root.__reactContainer$mock = { memoizedProps: { store } };
   job.document.querySelector = selector => selector === '#root' || selector.includes('#cvat_canvas_wrapper') ? job.root : null;
+  const defaultKey = '`';
   const press = (letter, opts = {}) => job.fire('window:keydown', {
-    altKey: true, key: letter.toLowerCase(), code: 'Key' + letter, stopImmediatePropagation() {}, ...opts,
+    altKey: letter !== defaultKey, key: letter.toLowerCase(),
+    code: letter === defaultKey ? 'Backquote' : 'Key' + letter, stopImmediatePropagation() {}, ...opts,
   });
-  assert.equal(press('H', { target: new HTMLElement(true) }).prevented, false);
-  assert.equal(press('H', { isComposing: true }).prevented, false);
-  press('H', { repeat: true });
-  if (key !== 'H') assert.equal(press('H').prevented, false);
+  const active = key || defaultKey;
+  assert.equal(press(active, { target: new HTMLElement(true) }).prevented, false);
+  assert.equal(press(active, { isComposing: true }).prevented, false);
+  press(active, { repeat: true });
+  if (key !== defaultKey) assert.equal(press(defaultKey).prevented, false);
   assert.equal(job.prompts.length, 0);
   if (key) {
     assert.equal(press(key).prevented, true);
@@ -125,10 +128,11 @@ function checkHeadShortcut(settings, key) {
     assert.match(job.prompts[0], /head #1 .*10\/100 px/);
   }
 }
-checkHeadShortcut({}, 'H');
+checkHeadShortcut({}, '`');
 checkHeadShortcut({ 'fit-heads': 'Alt+J' }, 'J');
+checkHeadShortcut({ 'fit-heads': 'Alt+H' }, 'H');
 checkHeadShortcut({ 'fit-heads': '' }, null);
-checkHeadShortcut({ brush: 'Alt+H' }, null);
+checkHeadShortcut({ brush: '`' }, null);
 console.log('PASS: head alignment shortcut, saved bindings, cancellation, repeat, editable and composition guards.');
 
 // The preview is scoped to the legacy internal mask layer. Re-render only
