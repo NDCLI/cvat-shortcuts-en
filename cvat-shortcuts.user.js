@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT Shortcuts & Mask Tools (EN)
 // @namespace    cvat-shortcuts-en
-// @version      2.3.12
+// @version      2.3.14
 // @description  Lock zoom, switch labels, edit masks, resolve overlaps and fit heads to people.
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -43,7 +43,7 @@
   const ANTISPILL_STORAGE_KEY = 'cvat-tools-antispill-settings-en-v1';
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
   const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
-  const HEAD_HINT = 'Clip any part of a head outside its person mask when drawing or editing either mask.';
+  const HEAD_HINT = 'If the head only touches a nearby person, keep it intact and check again when you draw the person. Use Group to pair the head with its person in CVAT.';
   const ANTISPILL_MODE_META = {
     clip_new: {
       icon: '🛡', label: 'Preserve', color: '#08785a',
@@ -595,11 +595,14 @@
   }
 
   function subtract(grid, cutter) {
-    forOverlap(grid, cutter, i => { grid.data[i] = 0; });
+    let changed = false;
+    forOverlap(grid, cutter, i => { grid.data[i] = 0; changed = true; });
+    return changed;
   }
 
-  // Brush edits use the full committed mask. Percentage limits apply only to frame actions.
-  function propose(plan, mask, next) {
+  // A head fit and a subsequent head-to-head cut can each look reasonable in
+  // isolation. Check their combined effect against the original brush stroke.
+  function propose(plan, mask, next, cutByHead = false) {
     const originalSize = countMaskPixels(mask.grid);
     const kept = countMaskPixels(next);
     const removed = originalSize - kept;
@@ -608,18 +611,41 @@
       plan.warnings.push('Kept ' + mask.name + ' #' + mask.state.clientID + ' because trimming would remove the entire mask.');
       return false;
     }
+    if (cutByHead && kept <= removed) {
+      plan.warnings.push('Kept head #' + mask.state.clientID + ' because the two heads overlap too much.');
+      return false;
+    }
     if (!plan.brush && (kept < 2 || removed * 100 > originalSize * antispillSettings.maxCutPercent)) {
       plan.warnings.push(mask.name + ' #' + mask.state.clientID + ' exceeds the limit (' + removed + '/' + originalSize + ' px)');
       return false;
     }
     const points = encodeGridToCvatPoints(next.data, next.width, next.height, next.left, next.top);
     if (!points) return false;
+    // CVAT 2.57 cropMask returns [0, 0, 0, 0] for a single occupied row or column.
+    if (internalCVAT && (points.at(-4) === points.at(-2) || points.at(-3) === points.at(-1))) {
+      plan.warnings.push('Kept ' + mask.name + ' #' + mask.state.clientID + ' because the remaining mask is too thin for CVAT to save.');
+      return false;
+    }
     plan.edits.push({ ...snapshot(mask.state), next: points, removed, originalSize });
     return true;
   }
 
-  // When editing a person, only fit heads for which that person is the best match.
-  function fittedHead(plan, head, people, onlyPerson = null) {
+  // A person already covering most of another head is not a safe match for
+  // an ungrouped head. Count locked heads too, even outside the new head's box.
+  function hasOtherHead(head, person, heads) {
+    const group = groupID(person.state);
+    return heads.some(other => {
+      if (other.name !== 'head' || other.state.clientID === head.state.clientID) return false;
+      const otherGroup = groupID(other.state);
+      if (otherGroup && otherGroup !== group) return false;
+      const overlap = countOverlapPixels(other.grid, person.grid);
+      return overlap > 0 && (otherGroup !== 0 || overlap * 2 > countMaskPixels(other.grid));
+    });
+  }
+
+  // null defers the entire automatic head operation. A complete match returns
+  // the original grid so ordinary overlap cleanup can still run.
+  function fittedHead(plan, head, people, onlyPerson = null, getHeads = null) {
     const h = head.grid;
     const size = countMaskPixels(h);
     const group = groupID(head.state);
@@ -634,24 +660,37 @@
       } else second = Math.max(second, overlap);
     }
     if (onlyPerson && best !== onlyPerson) return null;
-    if (!best || score === size) {
+    if (!best) {
       if (plan.brush && !onlyPerson) {
-        if (score === size && size) plan.status = 'Fit heads · The head is already inside the person mask.';
-        else if (!size) plan.warnings.push('Fit heads · The head mask is empty.');
-        else if (group && !people.some(p => groupID(p.state) === group)) {
+        if (!size) plan.warnings.push('Fit heads · The head mask is empty.');
+        else if (group && !people.some(p => p.name === 'person' && groupID(p.state) === group)) {
           plan.warnings.push('Fit heads · No overlapping person in group #' + group + '.');
-        } else plan.warnings.push('Fit heads · No visible person mask overlaps the head.');
+        } else plan.status = 'Fit heads · Kept the head. It will be checked again when you draw the person.';
       }
       return null;
     }
+    if (!plan.brush && score === size) return null;
     if (!plan.brush && score * 100 < size * 80) {
       plan.warnings.push('Kept head #' + head.state.clientID + '. Frame-wide fitting requires at least 80% overlap.');
       return null;
     }
-    if (second === score || (!plan.brush && second > 0 &&
-        (second * 10 >= score * 9 || (score - second) * 100 < size * 15))) {
+    if (second > 0 && (second * 10 >= score * 9 || (score - second) * 100 < size * 15)) {
       plan.warnings.push('Fit heads · Ambiguous person match for head #' + head.state.clientID + ' (' + score + ' and ' + second + ' px).');
       return null;
+    }
+    if (plan.brush && !group) {
+      // Without an explicit CVAT group, the unmatched part is also a candidate:
+      // the correct person may not have been drawn yet.
+      if (score <= size - score || hasOtherHead(head, best, getHeads(best))) {
+        const reason = score <= size - score ? 'covers at most half of the head' : 'already has another head';
+        plan.status = 'Fit heads · Kept head #' + head.state.clientID + '. Person #' +
+          best.state.clientID + ' ' + reason + '. Draw or edit the person to check again.';
+        return null;
+      }
+    }
+    if (score === size) {
+      if (!onlyPerson) plan.status = 'Fit heads · The head is already inside the person mask.';
+      return h;
     }
     const next = { ...h, data: new Uint8Array(h.data.length) };
     forOverlap(h, best.grid, i => { next.data[i] = 1; });
@@ -687,25 +726,37 @@
     if (!head && !person && mode === 'off') return plan;
 
     const peers = nearbyMasks(states, active, (name, other) =>
-      (head && name === 'person') || (person && name === 'head' && !other.lock) ||
+      (head && name === 'person') || (person && name === 'head') ||
       (mode !== 'off' && !(mode === 'cut_others' && other.lock) && !isMaskOverlapAllowed(active.name, name)));
     const conflicts = peers.filter(peer => !isMaskOverlapAllowed(active.name, peer.name));
-    const fitted = head && fittedHead(plan, active, peers);
+    const fitted = head && fittedHead(plan, active, peers, null,
+      body => nearbyMasks(states, body, (name, other) => name === 'head' && other.clientID !== state.clientID));
+    // Do not let Preserve/Overwrite cut either head while the match is unresolved.
+    if (head && !fitted) return plan;
     let result = fitted || active.grid;
+    let cutByHead = false;
     // Test the entire remaining footprint, including overlap left over after an erasure.
     // Fit first so discarded head pixels can never cut into another mask.
     if (mode === 'clip_new' && conflicts.length) {
       const next = copyGrid(result);
-      for (const peer of conflicts) subtract(next, peer.grid);
-      if (next.data.includes(1)) result = next;
-      else plan.warnings.push('Skipped overlap to avoid removing all of ' + active.name + ' #' + state.clientID + '.');
+      let changed = false;
+      for (const peer of conflicts) {
+        if (!subtract(next, peer.grid)) continue;
+        changed = true;
+        if (head && peer.name === 'head') cutByHead = true;
+      }
+      if (changed && next.data.includes(1)) result = next;
+      else if (changed) {
+        plan.warnings.push('Skipped overlap to avoid removing all of ' + active.name + ' #' + state.clientID + '.');
+        if (cutByHead) return plan;
+      }
     }
-    if (result !== active.grid) propose(plan, active, result);
+    if (result !== active.grid && !propose(plan, active, result, cutByHead)) return plan;
     if (mode === 'cut_others') {
       for (const peer of conflicts) {
         const next = copyGrid(peer.grid);
         subtract(next, result);
-        propose(plan, peer, next);
+        propose(plan, peer, next, head && peer.name === 'head');
       }
     }
 
@@ -715,8 +766,8 @@
         if (child.name !== 'head' || child.state.lock || !countOverlapPixels(child.grid, result)) continue;
         const others = nearbyMasks(states, child, (name, other) =>
           name === 'person' && other.clientID !== state.clientID);
-        const next = fittedHead(plan, child, [body, ...others], body);
-        if (next) propose(plan, child, next);
+        const next = fittedHead(plan, child, [body, ...others], body, () => peers);
+        if (next && next !== child.grid) propose(plan, child, next);
       }
     }
     return plan;
@@ -1125,7 +1176,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Mask settings · 2.3.12';
+      title.textContent = 'Mask settings · 2.3.14';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -1190,7 +1241,7 @@
       fitCheck.checked = !!antispillSettings.fitHead;
       fitCheck.onchange = () => saveAntispillSettings({ ...antispillSettings, fitHead: fitCheck.checked });
       fitLabel.title = HEAD_HINT + (maskSettings['toggle-fit'] ? ' Toggle with ' + maskSettings['toggle-fit'] + '.' : '');
-      fitLabel.append(fitCheck, ' Auto-fit heads when drawing or editing head or person masks, even in Free Draw.');
+      fitLabel.append(fitCheck, ' Auto-fit heads when drawing or editing, even in Free Draw. Keep the head intact if the person match is uncertain.');
       pop.append(fitBtn, fitLabel);
 
       const wlTitle = document.createElement('div');
